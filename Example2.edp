@@ -1,0 +1,337 @@
+load "medit"
+load "ff-IpOpt"
+include "cube.idp"
+
+real t0 = clock();
+
+// ================== 1. MESH & CONTROL BOUNDARY ==================
+int[int] Nxyz = [30, 20, 10];
+real[int, int] Bxyz = [[-6., 6.], [-2., 2.], [0., 2.]];
+int[int, int] Lxyz = [[3, 1], [2, 2], [2, 2]];
+mesh3 Th = Cube(Nxyz, Bxyz, Lxyz);
+
+// Chi trich xuat mat bien chiu dieu khien (label = 1: mat x = 6)
+int[int] controlLabs = [1];
+meshS ThS = extract(Th, label=controlLabs);
+
+// ================== 2. FINITE ELEMENT SPACES ==================
+fespace Vh(Th, P1);    // Khong gian trang thai & lien hop trong mien (P1)
+fespace Sh(ThS, P1);   // Khong gian vet P1 tren bien dieu khien
+fespace Gh(ThS, P0);   // Khong gian dieu khien hang so tung manh (P0) tren bien
+
+// ================== 3.(Bang 1 - Test 1) ==================
+real E = 20e5;          // Young's modulus (20 x 10^5)
+real nu = 0.3;          // Poisson ratio
+real mu = E / (2. * (1. + nu));
+real kappa = E * nu / ((1. + nu) * (1. - 2. * nu)); // Hang so Lame thu 2
+
+real lambdaReg = 1e-9;  // He so chinh quy hoa Tikhonov (lambda trong bai bao)
+real alphaRobin = 1.0;  // He so bien Robin 
+real gammaObs = 1.0;    // Trong so quan sat tren bien 
+
+func beta1 = 1.0;
+func beta2 = 1.0;
+func beta3 = 1.0;
+
+// ======================================================
+// BUOC 1: GIAI BAI TOAN CHI CO BODY FORCE f (g = 0) -> TIM u_f
+// ======================================================
+Vh ff1, ff2, ff3;
+ff1[] = 0;
+ff2[] = 0;
+ff3[] = -10;
+
+func real[int] SolveStateF1(real[int] fvec)
+{
+    Vh u1, u2, u3, v1, v2, v3;
+    Vh f1, f2, f3;
+    [f1[], f2[], f3[]] = fvec;
+
+    solve ElasticF([u1, u2, u3], [v1, v2, v3])
+        = int3d(Th)(
+              kappa * (dx(u1)+dy(u2)+dz(u3)) * (dx(v1)+dy(v2)+dz(v3))
+            + 2.*mu * (
+                  dx(u1)*dx(v1)
+                + dy(u2)*dy(v2)
+                + dz(u3)*dz(v3)
+                + (dz(u2)+dy(u3)) * (dz(v2)+dy(v3)) / 2.
+                + (dz(u1)+dx(u3)) * (dz(v1)+dx(v3)) / 2.
+                + (dy(u1)+dx(u2)) * (dy(v1)+dx(v2)) / 2.
+              )
+          )
+        + int2d(Th, 1)(alphaRobin * (u1*v1 + u2*v2 + u3*v3))
+        - int3d(Th)(f1*v1 + f2*v2 + f3*v3)
+        + on(3, u1=0, u2=0, u3=0);
+
+    real[int] sol(3 * Vh.ndof);
+    sol = [u1[], u2[], u3[]];
+    return sol;
+}
+
+real[int] fvec(3 * Vh.ndof);
+fvec = [ff1[], ff2[], ff3[]];
+
+real[int] ufvec = SolveStateF1(fvec);
+Vh uf1, uf2, uf3;
+[uf1[], uf2[], uf3[]] = ufvec;
+
+// ======================================================
+// BUOC 2: TAO TRANG THAI MONG MUON u_d (voi f + g_d)
+// ======================================================
+Gh ginit1, ginit2, ginit3;
+ginit1[] = 0;
+ginit2[] = 0;
+ginit3[] = -200;
+
+func real[int] SolveStateF(real[int] gvec)
+{
+    Vh u1, u2, u3, v1, v2, v3;
+    Gh g1, g2, g3;
+    [g1[], g2[], g3[]] = gvec;
+
+    solve ElasticG([u1, u2, u3], [v1, v2, v3])
+        = int3d(Th)(
+              kappa * (dx(u1)+dy(u2)+dz(u3)) * (dx(v1)+dy(v2)+dz(v3))
+            + 2.*mu * (
+                  dx(u1)*dx(v1)
+                + dy(u2)*dy(v2)
+                + dz(u3)*dz(v3)
+                + (dz(u2)+dy(u3)) * (dz(v2)+dy(v3)) / 2.
+                + (dz(u1)+dx(u3)) * (dz(v1)+dx(v3)) / 2.
+                + (dy(u1)+dx(u2)) * (dy(v1)+dx(v2)) / 2.
+              )
+          )
+        + int2d(Th, 1)(alphaRobin * (u1*v1 + u2*v2 + u3*v3))
+        - int3d(Th)(ff1*v1 + ff2*v2 + ff3*v3)
+        - int2d(Th, 1)(beta1*g1*v1 + beta2*g2*v2 + beta3*g3*v3)
+        + on(3, u1=0, u2=0, u3=0);
+
+    real[int] sol(3 * Vh.ndof);
+    sol = [u1[], u2[], u3[]];
+    return sol;
+}
+
+real[int] ginitvec(3 * Gh.ndof);
+ginitvec = [ginit1[], ginit2[], ginit3[]];
+
+real[int] ustarvec = SolveStateF(ginitvec);
+
+Vh ustar1, ustar2, ustar3;
+[ustar1[], ustar2[], ustar3[]] = ustarvec;
+
+Vh udesired1, udesired2, udesired3;
+[udesired1[], udesired2[], udesired3[]] = ustarvec;
+
+// ======================================================
+// BUOC 3: TACH TRANG THAI u_d_bar = u_d - u_f (cong thuc 2.10)
+// ======================================================
+ustar1[] -= uf1[];
+ustar2[] -= uf2[];
+ustar3[] -= uf3[];
+
+// Muc tieu quan sat tren bien (neu gammaObs > 0)
+Sh uGammaBar1 = ustar1, uGammaBar2 = ustar2, uGammaBar3 = ustar3;
+
+// ======================================================
+// TOAN TU TRANG THAI S_bar(g) (chi co g, f = 0)
+// ======================================================
+func real[int] SolveState(real[int] gvec)
+{
+    Vh u1, u2, u3, v1, v2, v3;
+    Gh g1, g2, g3;
+    [g1[], g2[], g3[]] = gvec;
+
+    solve ElasticZeroF([u1, u2, u3], [v1, v2, v3])
+        = int3d(Th)(
+              kappa * (dx(u1)+dy(u2)+dz(u3)) * (dx(v1)+dy(v2)+dz(v3))
+            + 2.*mu * (
+                  dx(u1)*dx(v1)
+                + dy(u2)*dy(v2)
+                + dz(u3)*dz(v3)
+                + (dz(u2)+dy(u3)) * (dz(v2)+dy(v3)) / 2.
+                + (dz(u1)+dx(u3)) * (dz(v1)+dx(v3)) / 2.
+                + (dy(u1)+dx(u2)) * (dy(v1)+dx(v2)) / 2.
+              )
+          )
+        + int2d(Th, 1)(alphaRobin * (u1*v1 + u2*v2 + u3*v3))
+        - int2d(Th, 1)(beta1*g1*v1 + beta2*g2*v2 + beta3*g3*v3)
+        + on(3, u1=0, u2=0, u3=0);
+
+    real[int] sol(3 * Vh.ndof);
+    sol = [u1[], u2[], u3[]];
+    return sol;
+}
+
+// ======================================================
+// HAM MUC TIEU RUT GON J_bar(g) (cong thuc 2.11)
+// ======================================================
+func real J(real[int]& gvec)
+{
+    Vh u1, u2, u3;
+    [u1[], u2[], u3[]] = SolveState(gvec);
+
+    Gh g1, g2, g3;
+    [g1[], g2[], g3[]] = gvec;
+
+    real val = 0.5 * int3d(Th)(
+              (u1 - ustar1)^2
+            + (u2 - ustar2)^2
+            + (u3 - ustar3)^2
+          )
+        + 0.5 * lambdaReg * int2d(ThS)(
+              g1^2 + g2^2 + g3^2
+          );
+
+    if (gammaObs > 0.0) {
+        Sh u1S = u1, u2S = u2, u3S = u3;
+        val += 0.5 * gammaObs * int2d(ThS)(
+              (u1S - uGammaBar1)^2
+            + (u2S - uGammaBar2)^2
+            + (u3S - uGammaBar3)^2
+        );
+    }
+
+    return val;
+}
+
+// ======================================================
+// BAI TOAN LIEN HOP & GRADIENT (cong thuc 2.14 va 4.4)
+// ======================================================
+func real[int] gradJ(real[int]& gvec)
+{
+    Vh u1, u2, u3;
+    Gh g1, g2, g3;
+    [g1[], g2[], g3[]] = gvec;
+    [u1[], u2[], u3[]] = SolveState(gvec);
+
+    Vh p1, p2, p3, v1, v2, v3;
+    Sh u1S = u1, u2S = u2, u3S = u3;
+
+    solve Adjoint([p1, p2, p3], [v1, v2, v3])
+        = int3d(Th)(
+              kappa * (dx(p1)+dy(p2)+dz(p3)) * (dx(v1)+dy(v2)+dz(v3))
+            + 2.*mu * (
+                  dx(p1)*dx(v1)
+                + dy(p2)*dy(v2)
+                + dz(p3)*dz(v3)
+                + (dz(p2)+dy(p3)) * (dz(v2)+dy(v3)) / 2.
+                + (dz(p1)+dx(p3)) * (dz(v1)+dx(v3)) / 2.
+                + (dy(p1)+dx(p2)) * (dy(v1)+dx(v2)) / 2.
+              )
+          )
+        + int2d(Th, 1)(alphaRobin * (p1*v1 + p2*v2 + p3*v3))
+        - int3d(Th)(
+              (u1 - ustar1)*v1
+            + (u2 - ustar2)*v2
+            + (u3 - ustar3)*v3
+          )
+        - int2d(Th, 1)(
+              gammaObs * (
+                    (u1S - uGammaBar1)*v1
+                  + (u2S - uGammaBar2)*v2
+                  + (u3S - uGammaBar3)*v3
+              )
+          )
+        + on(3, p1=0, p2=0, p3=0);
+
+    // Chieu p ra bien ThS va tinh tich phan tren tung tam giac P0 de lay dao ham theo G_j
+    // (tuong duong lambda * M_Gamma^c * g + C^T * p trong cong thuc 4.4)
+    Sh p1S = p1, p2S = p2, p3S = p3;
+    varf vGrad1(unused, phi) = int2d(ThS)((lambdaReg * g1 + beta1 * p1S) * phi);
+    varf vGrad2(unused, phi) = int2d(ThS)((lambdaReg * g2 + beta2 * p2S) * phi);
+    varf vGrad3(unused, phi) = int2d(ThS)((lambdaReg * g3 + beta3 * p3S) * phi);
+
+    real[int] r1vec = vGrad1(0, Gh);
+    real[int] r2vec = vGrad2(0, Gh);
+    real[int] r3vec = vGrad3(0, Gh);
+
+    real[int] sol(3 * Gh.ndof);
+    sol = [r1vec, r2vec, r3vec];
+    return sol;
+}
+
+// ======================================================
+// IPOPT OPTIMIZATION (co rang buoc hop lb <= g <= ub)
+// ======================================================
+Gh lb1, lb2, lb3, ub1, ub2, ub3;
+lb1[] = -300.0; lb2[] = -300.0; lb3[] = -300.0;
+ub1[] =  300.0; ub2[] =  300.0; ub3[] =  300.0;
+
+real[int] lbvec(3 * Gh.ndof), ubvec(3 * Gh.ndof);
+lbvec = [lb1[], lb2[], lb3[]];
+ubvec = [ub1[], ub2[], ub3[]];
+
+Gh g1, g2, g3, g1after, g2after, g3after;
+g1[] = -200;
+g2[] = -200;
+g3[] = -200;
+
+real[int] gvec(3 * Gh.ndof);
+gvec = [g1[], g2[], g3[]];
+
+cout << "||g_init||^2_{L2(Gamma_N)} = " << int2d(ThS)(g1^2 + g2^2 + g3^2) << endl;
+
+IPOPT(J, gradJ, gvec, lb=lbvec, ub=ubvec, tol=1e-20, maxiter=100);
+
+[g1after[], g2after[], g3after[]] = gvec;
+cout << "||g_opt||^2_{L2(Gamma_N)}  = " << int2d(ThS)(g1after^2 + g2after^2 + g3after^2) << endl;
+
+// ======================================================
+// KET QUA & SAI SO
+// ======================================================
+Vh u1, u2, u3;
+[u1[], u2[], u3[]] = SolveState(gvec);
+
+real errU = sqrt(int3d(Th)((udesired1 - u1 - uf1)^2 + (udesired2 - u2 - uf2)^2 + (udesired3 - u3 - uf3)^2));
+real normUd = sqrt(int3d(Th)(udesired1^2 + udesired2^2 + udesired3^2));
+
+real errG = sqrt(int2d(ThS)((ginit1 - g1after)^2 + (ginit2 - g2after)^2 + (ginit3 - g3after)^2));
+real normGd = sqrt(int2d(ThS)(ginit1^2 + ginit2^2 + ginit3^2));
+
+cout << "=========================================" << endl;
+cout << "J_bar(g_opt)            = " << J(gvec) << endl;
+cout << "||u - u_d||_L2(Omega)   = " << errU << endl;
+cout << "Relative error in u     = " << errU / normUd << endl;
+cout << "||g - g_d||_L2(Gamma_N) = " << errG << endl;
+cout << "Relative error in g     = " << errG / normGd << endl;
+cout << "Time                    = " << clock() - t0 << " s" << endl;
+cout << "=========================================" << endl;
+
+// ======================================================
+// VISUALIZATION (CHI DUNG MEDIT DE TO MAU BE MAT 3D)
+// ======================================================
+real coef = 35;
+
+// --- HINH (a): The 3D object ---
+medit("a_The_3D_object", Th);
+
+// --- HINH (b): The computed control ---
+Sh g3Plot = g3after;
+medit("b_Computed_control_on_GammaN", ThS, g3Plot);
+
+// (Tuy chon) Ve chuyen vi u_x tren toan khoi 3D de ra hinh cau vong 3D giong mau:
+Vh u1Total = u1 + uf1;
+mesh3 ThOptimal = movemesh3(Th,
+    transfo=[x + coef*(u1 + uf1),
+             y + coef*(u2 + uf2),
+             z + coef*(u3 + uf3)]);
+medit("b_Displacement_ux_on_3D_beam", ThOptimal, u1Total);
+
+// --- HINH (c): Undeformed and desired deformed material ---
+int[int] labSame = [1,5, 2,5, 3,5];
+mesh3 ThInitSame = movemesh3(Th, transfo=[x, y, z], label=labSame);
+mesh3 ThDesSame  = movemesh3(Th,
+    transfo=[x + coef*udesired1, y + coef*udesired2, z + coef*udesired3],
+    label=labSame);
+medit("c_Undeformed_and_Desired", ThInitSame, ThDesSame);
+
+// --- HINH (d): Desired shape and computed shape (2 nhan khac nhau -> 2 mau khac nhau) ---
+int[int] labDes = [1,2, 2,2, 3,2];
+int[int] labOpt = [1,3, 2,3, 3,3];
+mesh3 ThDesColor = movemesh3(Th,
+    transfo=[x + coef*udesired1, y + coef*udesired2, z + coef*udesired3],
+    label=labDes);
+mesh3 ThOptColor = movemesh3(Th,
+    transfo=[x + coef*(u1 + uf1), y + coef*(u2 + uf2), z + coef*(u3 + uf3)],
+    label=labOpt);
+medit("d_Desired_and_Computed", ThDesColor, ThOptColor);
