@@ -1,0 +1,385 @@
+load "medit"
+load "msh3"
+load "ff-Ipopt"
+
+// ================== PARAMETERS ==================
+real innerRadius = 1.;
+real outerRadius = 2.;
+int innerDiv = 120;
+int outerDiv = 240;
+
+real E = 20 * 1e5;
+real nu = 0.3;
+real mu = E/(2.*(1.+nu));
+real lambdaLame = E*nu/((1.+nu)*(1.-2.*nu));
+
+real alphaRobin = 1e5;
+real beta = 1.;
+real lambdaReg = 1e-14;
+real gamma = 1;
+real pressure = 200.;
+
+real controlMin = -1000.;
+real controlMax = 1000.;
+
+// ================== MESH ==================
+border innerCircle(t=0,2*pi)
+{
+    x=innerRadius*cos(t);
+    y=innerRadius*sin(t);
+    label=1;
+}
+
+border outerCircle(t=0,2*pi)
+{
+    x=outerRadius*cos(t);
+    y=outerRadius*sin(t);
+    label=2;
+}
+
+mesh Th = buildmesh(outerCircle(outerDiv)+innerCircle(-innerDiv));
+real hmax = Th.hmax;
+
+// ================== BOUNDARY MESH ==================
+int[int] outerLabels = [2];
+meshL ThOuter = extract(Th,label=outerLabels);
+
+// ================== FINITE ELEMENT SPACES ==================
+fespace Vh(Th,P1);
+fespace Gh(ThOuter,P0);
+fespace VhOuter(ThOuter,P1);
+matrix Rtrace = interpolate(VhOuter, Vh); // Chieu ham P1 tu luoi Th ra luoi bien ThOuter
+
+cout << "Number of elements = " << Th.nt << endl;
+cout << "Number of state DoF = " << Vh.ndof << endl;
+cout << "Number of control DoF = " << Gh.ndof << endl;
+
+
+func real[int] SolvePressure()
+{
+    Vh uX,uY,vX,vY;
+
+    solve PressureProblem([uX,uY],[vX,vY])
+        = int2d(Th)(
+              lambdaLame*(dx(uX)+dy(uY))*(dx(vX)+dy(vY))
+            + 2.*mu*(dx(uX)*dx(vX)+dy(uY)*dy(vY)
+            + 0.5*(dy(uX)+dx(uY))*(dy(vX)+dx(vY)))
+          )
+        + int1d(Th,2)(alphaRobin*(uX*vX+uY*vY))
+        - int1d(Th,1)(pressure*(x/sqrt(x*x+y*y)*vX
+                              +y/sqrt(x*x+y*y)*vY));
+
+    real[int] sol(2*Vh.ndof);
+    sol = [uX[],uY[]];
+    return sol;
+}
+
+// ================== COMPUTE UF ==================
+real[int] ufVec = SolvePressure();
+
+Vh ufX,ufY;
+[ufX[],ufY[]] = ufVec;
+
+
+Gh gDesiredX,gDesiredY;
+
+gDesiredX = -(500.+250.*(x*x-y*y)/(x*x+y*y))*x/outerRadius;
+gDesiredY = -(500.+250.*(x*x-y*y)/(x*x+y*y))*y/outerRadius;
+
+real[int] gDesiredVec(2*Gh.ndof);
+gDesiredVec = [gDesiredX[],gDesiredY[]];
+
+cout << "Target control norm = "
+     << sqrt(int1d(Th,2)(gDesiredX^2+gDesiredY^2)) << endl;
+
+
+func real[int] SolveState(real[int] gVec)    /* without body force/pressure */
+{
+    Vh uX,uY,vX,vY;
+    Gh gX,gY;
+
+    [gX[],gY[]] = gVec;
+
+    solve StateProblem([uX,uY],[vX,vY])
+        = int2d(Th)(
+              lambdaLame*(dx(uX)+dy(uY))*(dx(vX)+dy(vY))
+            + 2.*mu*(dx(uX)*dx(vX)+dy(uY)*dy(vY)
+            + 0.5*(dy(uX)+dx(uY))*(dy(vX)+dx(vY)))
+          )
+        + int1d(Th,2)(alphaRobin*(uX*vX+uY*vY))
+        - int1d(Th,2)(beta*(gX*vX+gY*vY));
+
+    real[int] sol(2*Vh.ndof);
+    sol = [uX[],uY[]];
+    return sol;
+}
+
+real[int] uDesiredRedVec = SolveState(gDesiredVec);
+
+Vh uDesiredRedX,uDesiredRedY;
+[uDesiredRedX[],uDesiredRedY[]] = uDesiredRedVec;
+
+Vh uDesiredFullX = ufX+uDesiredRedX;
+Vh uDesiredFullY = ufY+uDesiredRedY;
+
+cout << "Desired state norm = "
+     << sqrt(int2d(Th)(uDesiredFullX^2 + uDesiredFullY^2)) << endl;
+
+
+func real J(real[int] gVec)
+{
+    Vh uX,uY;
+    Gh gX,gY;
+
+    [uX[],uY[]] = SolveState(gVec);
+    [gX[],gY[]] = gVec;
+
+    real trackingDomain = 0.5*int2d(Th)(
+          (uX-uDesiredRedX)^2
+        + (uY-uDesiredRedY)^2
+    );
+
+    real trackingBoundary = gamma/2.*int1d(Th,1)(
+          (uX-uDesiredRedX)^2
+        + (uY-uDesiredRedY)^2
+    );
+
+    real regularization = lambdaReg/2.*int1d(Th,2)(
+        gX^2+gY^2
+    );
+
+    return trackingDomain+trackingBoundary+regularization;
+}
+
+
+func real[int] gradJ(real[int] gVec)
+{
+    Vh uX,uY,pX,pY,vX,vY;
+    Gh gX,gY,rX,rY;
+
+    [uX[],uY[]] = SolveState(gVec);
+    [gX[],gY[]] = gVec;
+
+    solve AdjointProblem([pX,pY],[vX,vY])
+        = int2d(Th)(
+              lambdaLame*(dx(pX)+dy(pY))*(dx(vX)+dy(vY))
+            + 2.*mu*(dx(pX)*dx(vX)+dy(pY)*dy(vY)
+            + 0.5*(dy(pX)+dx(pY))*(dy(vX)+dx(vY)))
+          )
+        + int1d(Th,2)(alphaRobin*(pX*vX+pY*vY))
+        - int2d(Th)(
+              (uX-uDesiredRedX)*vX
+            + (uY-uDesiredRedY)*vY
+          )
+        - int1d(Th,1)(
+              gamma*(uX-uDesiredRedX)*vX
+            + gamma*(uY-uDesiredRedY)*vY
+          );
+
+    VhOuter pOuterX, pOuterY;
+    pOuterX[] = Rtrace * pX[];
+    pOuterY[] = Rtrace * pY[];
+
+    varf vGradX(unused, wX) = int1d(ThOuter)((lambdaReg*gX + beta*pOuterX)*wX);
+    varf vGradY(unused, wY) = int1d(ThOuter)((lambdaReg*gY + beta*pOuterY)*wY);
+
+    real[int] grad1 = vGradX(0, Gh);
+    real[int] grad2 = vGradY(0, Gh);
+
+    real[int] sol(2*Gh.ndof);
+    sol = [grad1, grad2];
+
+    return sol;
+}
+
+
+Gh gX,gY,gXafter,gYafter;
+
+gX = 100.;
+gY = 100.;
+
+real[int] gVec(2*Gh.ndof);
+gVec = [gX[],gY[]];
+
+real[int] lbVec(2*Gh.ndof);
+real[int] ubVec(2*Gh.ndof);
+
+lbVec = controlMin;
+ubVec = controlMax;
+
+cout << "Initial objective = " << J(gVec) << endl;
+
+real objScale = 1e5;
+
+func real Jscaled(real[int] gVec)
+{
+    return objScale * J(gVec);
+}
+
+func real[int] gradJscaled(real[int] gVec)
+{
+    real[int] gr = gradJ(gVec);
+    gr *= objScale;
+    return gr;
+}
+
+IPOPT(Jscaled, gradJscaled, gVec, lb=lbVec, ub=ubVec, tol=1e-10, maxiter=1500, printlevel=5);
+
+[gXafter[],gYafter[]] = gVec;
+
+cout << "Final objective = " << J(gVec) << endl;
+
+cout << "Initial control norm = "
+     << sqrt(int1d(Th,2)(gX^2+gY^2)) << endl;
+
+cout << "Optimal control norm = "
+     << sqrt(int1d(Th,2)(gXafter^2+gYafter^2)) << endl;
+
+
+func real[int] SolveLameValidation()
+{
+    Vh uX,uY,vX,vY;
+
+    solve StateProblem([uX,uY],[vX,vY])
+        = int2d(Th)(
+              lambdaLame*(dx(uX)+dy(uY))*(dx(vX)+dy(vY))
+            + 2.*mu*(dx(uX)*dx(vX)+dy(uY)*dy(vY)
+            + 0.5*(dy(uX)+dx(uY))*(dy(vX)+dx(vY)))
+          )
+        - int1d(Th,1)(
+              pressure*(x/sqrt(x*x+y*y)*vX
+                       +y/sqrt(x*x+y*y)*vY)
+          );
+
+    real[int] sol(2*Vh.ndof);
+    sol = [uX[],uY[]];
+    return sol;
+}
+
+// ================== ANALYTICAL SOLUTION ==================
+func real uExactRadial(real rr)
+{
+    return pressure*innerRadius^2/(E*(outerRadius^2-innerRadius^2))
+          *((1.-nu-2.*nu^2)*rr+(1.+nu)*outerRadius^2/rr);
+}
+
+func real hoopExact(real rr)
+{
+    return pressure*innerRadius^2/(outerRadius^2-innerRadius^2)
+          *(1.+outerRadius^2/(rr^2));
+}
+
+
+real[int] uOptimalRedVec = SolveState(gVec);
+
+Vh uOptimalRedX,uOptimalRedY;
+[uOptimalRedX[],uOptimalRedY[]] = uOptimalRedVec;
+
+Vh uOptimalFullX = ufX+uOptimalRedX;
+Vh uOptimalFullY = ufY+uOptimalRedY;
+
+// ================== STATE ERROR ==================
+real errState = sqrt(int2d(Th)(
+      (uOptimalFullX-uDesiredFullX)^2
+    + (uOptimalFullY-uDesiredFullY)^2
+));
+
+real normDesired = sqrt(int2d(Th)(
+    uDesiredFullX^2+uDesiredFullY^2
+));
+
+real relStateError = errState/(normDesired + 1e-14);
+
+// ================== CONTROL ERROR ==================
+real errControl = sqrt(int1d(Th,2)(
+      (gXafter-gDesiredX)^2
+    + (gYafter-gDesiredY)^2
+));
+
+real normControl = sqrt(int1d(Th,2)(
+    gDesiredX^2+gDesiredY^2
+));
+
+real relControlError = errControl/(normControl + 1e-14);
+
+// ================== RESULTS ==================
+cout << endl;
+cout << "===== OPTIMAL CONTROL RESULTS =====" << endl;
+cout << "Objective value = " << J(gVec) << endl;
+cout << "State error = " << errState << endl;
+cout << "Relative state error = " << relStateError << endl;
+cout << "Control error = " << errControl << endl;
+cout << "Relative control error = " << relControlError << endl;
+cout << "Mesh size hmax = " << hmax << endl;
+
+// ================== VISUALIZATION ==================
+real coef = 50.; // He so phong dai bien dang khi ve (khong anh huong tinh toan)
+
+// Ten file hinh duoc tao dong theo gia tri lambdaReg va objScale
+string strLR = "lambdaReg" + lambdaReg;
+string strOS = "objScale" + objScale;
+string suffix = "_" + strLR + "_" + strOS + ".eps";
+
+mesh ThDesired = movemesh(Th, [
+    x + coef*uDesiredFullX,
+    y + coef*uDesiredFullY
+]);
+
+mesh ThOptimal = movemesh(Th, [
+    x + coef*uOptimalFullX,
+    y + coef*uOptimalFullY
+]);
+
+// --- HINH 1: The 2D object (luoi ban dau) ---
+plot(Th, wait=1, ps="Initial_annulus_mesh" + suffix);
+
+// --- HINH 2: Computed control to mau min tren TOAN BO hinh (KHONG hien luoi) ---
+// Thac trien dieu hoa do lon dieu khien |g| tu bien ngoai vao ben trong toan mien 2D
+Gh gAfterMag = sqrt(gXafter^2 + gYafter^2);
+Vh gExt, wExt;
+solve ExtendControl(gExt, wExt)
+    = int2d(Th)(dx(gExt)*dx(wExt) + dy(gExt)*dy(wExt))
+    + int1d(Th, 2)(1e10 * gExt * wExt)
+    - int1d(Th, 2)(1e10 * gAfterMag * wExt);
+
+fespace VhOpt(ThOptimal, P1);
+VhOpt gExtOpt;
+gExtOpt[] = gExt[];
+
+// Khong truyen ten luoi vao plot -> to mau kin muot toan hinh, khong co duong luoi
+plot(gExtOpt, fill=1, value=1, nbiso=40, wait=1,
+     ps="Computed_control_g_filled_smoothly" + suffix);
+
+// (Tuy chon) Ve them do lon chuyen vi |u| to mau min tren toan hinh bien dang (khong luoi)
+Vh uOptMag = sqrt(uOptimalFullX^2 + uOptimalFullY^2);
+VhOpt uOptMagDef;
+uOptMagDef[] = uOptMag[];
+plot(uOptMagDef, fill=1, value=1, nbiso=40, wait=1,
+     ps="Optimal_displacement_u_filled_smoothly" + suffix);
+
+// --- HINH 3: Undeformed (xanh duong: 13) & Desired (cam: 3) ---
+int[int] labInit = [1, 13, 2, 13];
+int[int] labDesC = [1, 3,  2, 3];
+mesh ThInitCol = change(Th, label=labInit);
+mesh ThDesColC = change(ThDesired, label=labDesC);
+
+int[int] lab13 = [13];
+int[int] lab3  = [3];
+meshL ThInitBorder = extract(ThInitCol, label=lab13);
+meshL ThDesBorderC = extract(ThDesColC, label=lab3);
+
+plot(ThInitBorder, ThDesBorderC, dim=2, wait=1,
+     ps="Undeformed_blue_and_desired_orange" + suffix);
+
+// --- HINH 4: Desired (cam: 3) & Computed (xanh la: 7) ---
+int[int] labDes = [1, 3, 2, 3];
+int[int] labOpt = [1, 7, 2, 7];
+mesh ThDesCol = change(ThDesired, label=labDes);
+mesh ThOptCol = change(ThOptimal, label=labOpt);
+
+int[int] lab7 = [7];
+meshL ThDesBorder = extract(ThDesCol, label=lab3);
+meshL ThOptBorder = extract(ThOptCol, label=lab7);
+
+plot(ThDesBorder, ThOptBorder, dim=2, wait=1, 
+    ps="Desired_orange_and_computed_green" + suffix);
